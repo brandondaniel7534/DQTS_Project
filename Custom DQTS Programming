@@ -1,0 +1,257 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/time.h>
+#include <errno.h>
+
+#define MAX_PROCESSES 10
+#define MIN_QUANTUM 1
+#define MAX_QUANTUM 4
+
+// Store information about each process
+typedef struct {
+    int id;
+    pid_t pid;
+    int remaining_time;
+} Process;
+
+// Used to notify the scheduler when the timer expires
+volatile sig_atomic_t timer_expired = 0;
+
+// Signal handler for SIGALRM
+void alarm_handler(int signum) {
+    timer_expired = 1;
+}
+
+// Calculate the dynamic time quantum
+int calculate_quantum(Process p[], int n) {
+    int total_remaining = 0;
+    int active_processes = 0;
+
+    // Calculate total remaining burst time
+    for (int i = 0; i < n; i++) {
+        if (p[i].remaining_time > 0) {
+            total_remaining += p[i].remaining_time;
+            active_processes++;
+        }
+    }
+
+    if (active_processes == 0) {
+        return 0;
+    }
+
+    // Q = ceil(total remaining / (2 * active processes))
+    int quantum = (total_remaining +
+                   (2 * active_processes) - 1) /
+                   (2 * active_processes);
+
+    // Apply minimum and maximum quantum limits
+    if (quantum < MIN_QUANTUM)
+        quantum = MIN_QUANTUM;
+
+    if (quantum > MAX_QUANTUM)
+        quantum = MAX_QUANTUM;
+
+    return quantum;
+}
+
+// Create a one-shot timer
+void start_timer(int seconds) {
+    struct itimerval timer = {0};
+
+    timer.it_value.tv_sec = seconds;
+    timer.it_value.tv_usec = 0;
+
+    setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+// Disable the timer
+void stop_timer() {
+    struct itimerval timer = {0};
+    setitimer(ITIMER_REAL, &timer, NULL);
+}
+
+int main() {
+
+    Process p[MAX_PROCESSES];
+    int n;
+
+    printf("====================================\n");
+    printf(" DYNAMIC QUANTUM TIME SHARING (DQTS)\n");
+    printf("====================================\n");
+
+    // Get number of processes
+    printf("Enter number of processes (1-10): ");
+    if (scanf("%d", &n) != 1 ||
+        n < 1 || n > MAX_PROCESSES) {
+        printf("Invalid number of processes!\n");
+        return 1;
+    }
+
+    // Get burst time for each process
+    for (int i = 0; i < n; i++) {
+
+        p[i].id = i + 1;
+
+        printf("Enter burst time for P%d (1-30 seconds): ",
+               p[i].id);
+
+        if (scanf("%d", &p[i].remaining_time) != 1 ||
+            p[i].remaining_time < 1 ||
+            p[i].remaining_time > 30) {
+            printf("Invalid burst time!\n");
+            return 1;
+        }
+    }
+
+    printf("\nCreating child processes...\n");
+
+    // Create child processes
+    for (int i = 0; i < n; i++) {
+
+        p[i].pid = fork();
+
+        if (p[i].pid < 0) {
+            perror("fork failed");
+
+            for (int j = 0; j < i; j++) {
+                kill(p[j].pid, SIGKILL);
+                waitpid(p[j].pid, NULL, 0);
+            }
+
+            return 1;
+        }
+
+        if (p[i].pid == 0) {
+
+            // Child process initially pauses itself
+            raise(SIGSTOP);
+
+            // Simulate CPU workload
+            volatile unsigned long long counter = 0;
+
+            while (1) {
+                counter++;
+            }
+        }
+
+        // Parent waits until child is stopped
+        waitpid(p[i].pid, NULL, WUNTRACED);
+
+        printf("Process P%d created (PID: %d)\n",
+               p[i].id, p[i].pid);
+    }
+
+    // Register SIGALRM handler
+    struct sigaction sa = {0};
+
+    sa.sa_handler = alarm_handler;
+    sigemptyset(&sa.sa_mask);
+
+    if (sigaction(SIGALRM, &sa, NULL) < 0) {
+        perror("sigaction");
+        return 1;
+    }
+
+    // Block SIGALRM while preparing the timer
+    sigset_t alarm_set, old_mask;
+    sigemptyset(&alarm_set);
+    sigaddset(&alarm_set, SIGALRM);
+
+    sigprocmask(SIG_BLOCK, &alarm_set, &old_mask);
+
+    printf("\n========== START DQTS SCHEDULING ==========\n");
+
+    int completed = 0;
+    int round = 1;
+
+    // Continue until all processes finish
+    while (completed < n) {
+
+        printf("\n---------- ROUND %d ----------\n", round);
+
+        for (int i = 0; i < n; i++) {
+
+            // Skip completed processes
+            if (p[i].remaining_time <= 0) {
+                continue;
+            }
+
+            // Calculate new quantum dynamically
+            int quantum = calculate_quantum(p, n);
+
+            // Do not execute longer than remaining time
+            int execution_time = quantum;
+
+            if (execution_time > p[i].remaining_time) {
+                execution_time = p[i].remaining_time;
+            }
+
+            printf("\nProcess P%d selected\n", p[i].id);
+            printf("Dynamic Quantum: %d seconds\n", quantum);
+            printf("Execution Time: %d seconds\n",
+                   execution_time);
+
+            // Reset timer status
+            timer_expired = 0;
+
+            // Resume child process
+            kill(p[i].pid, SIGCONT);
+
+            printf("P%d is RUNNING...\n", p[i].id);
+
+            // Start timer
+            start_timer(execution_time);
+
+            // Wait until SIGALRM is received
+            while (!timer_expired) {
+                sigsuspend(&old_mask);
+            }
+
+            // Stop timer
+            stop_timer();
+
+            // Pause the current process
+            kill(p[i].pid, SIGSTOP);
+
+            // Confirm that child has stopped
+            waitpid(p[i].pid, NULL, WUNTRACED);
+
+            // Update remaining burst time
+            p[i].remaining_time -= execution_time;
+
+            printf("P%d is PAUSED\n", p[i].id);
+
+            printf("Remaining Time: %d seconds\n",
+                   p[i].remaining_time);
+
+            // Check if process has completed
+            if (p[i].remaining_time == 0) {
+
+                kill(p[i].pid, SIGCONT);
+                kill(p[i].pid, SIGTERM);
+
+                waitpid(p[i].pid, NULL, 0);
+
+                completed++;
+
+                printf("P%d has COMPLETED!\n", p[i].id);
+            }
+        }
+
+        round++;
+    }
+
+    // Restore original signal mask
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+    printf("\n====================================\n");
+    printf(" ALL PROCESSES COMPLETED!\n");
+    printf(" DQTS SCHEDULING FINISHED\n");
+    printf("====================================\n");
+
+    return 0;
+}
